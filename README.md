@@ -4,13 +4,13 @@
 
 Skirt Physics adds lateral rigid-body joints and overlapping collision plates to existing skirt rigs. It uses Blender's native rigid-body world and is designed for local adjustments to an existing setup, such as an imported PMX skirt.
 
-**0.1.0 is a preview release.** Tested on Blender 5.2.2 LTS for Windows. Blender 5.2 or later is required. The panel defaults to Simplified Chinese, with an English toggle for its main controls.
+**0.1.1 is a preview release.** Tested on Blender 5.2.2 LTS for Windows. Blender 5.2 or later is required. The panel defaults to English and supports Simplified Chinese.
 
 ## Install
 
 1. Download the extension ZIP from [Releases](https://github.com/Lin928rain/skirt-physics/releases). Keep it zipped.
 2. In Blender, open **Edit → Preferences → Get Extensions**. Choose **Install from Disk** in the top-right menu, select the ZIP, and enable **Skirt Physics**.
-3. In the 3D Viewport, press **N** and open the **裙摆物理** tab. Turn off **简体中文** to switch the main controls to English.
+3. In the 3D Viewport, press **N** and open the **Skirt Physics** tab. Enable **简体中文** to switch the main controls to Simplified Chinese.
 
 ## Quick start
 

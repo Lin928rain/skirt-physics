@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Skirt Physics interface. Chinese is the default; English is available in the panel."""
+"""Skirt Physics interface. English is the default; Simplified Chinese is available in the panel."""
 import bpy
 from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProperty,
                        IntProperty, PointerProperty, StringProperty)
@@ -41,7 +41,7 @@ class SP_Object(bpy.types.PropertyGroup):
 
 class SP_Target(bpy.types.PropertyGroup):
     obj: PointerProperty(type=bpy.types.Object)
-    kind: EnumProperty(items=[("BODY","已有刚体 / Existing body",""),("GROUND","静态盒形代理 / Static box","")])
+    kind: EnumProperty(items=[("BODY","Existing body / 已有刚体",""),("GROUND","Static box / 静态盒形代理","")])
     ensure: BoolProperty()
 
 
@@ -51,7 +51,7 @@ class SP_Backup(bpy.types.PropertyGroup):
 
 
 class SP_State(bpy.types.PropertyGroup):
-    chinese: BoolProperty(name="简体中文",default=True)
+    chinese: BoolProperty(name="简体中文",default=False)
     pairs: CollectionProperty(type=SP_Pair)
     pair_index: IntProperty()
     a_chain: CollectionProperty(type=SP_Object)
@@ -65,7 +65,7 @@ class SP_State(bpy.types.PropertyGroup):
     friction: FloatProperty(default=.5,min=0,max=1)
     bounce: FloatProperty(default=0,min=0,max=1)
     pick_target: PointerProperty(type=bpy.types.Object)
-    kind: EnumProperty(items=[("BODY","已有刚体 / Existing body",""),("GROUND","静态盒形代理 / Static box","")])
+    kind: EnumProperty(items=[("BODY","Existing body / 已有刚体",""),("GROUND","Static box / 静态盒形代理","")])
     ensure: BoolProperty()
     preview: BoolProperty()
     advanced: BoolProperty()
@@ -200,8 +200,8 @@ class SP_UL_targets(bpy.types.UIList):
 
 class SP_PT_main(bpy.types.Panel):
     bl_idname="SP_PT_skirt_physics"
-    bl_label="裙摆物理 / Skirt Physics"
-    bl_category="裙摆物理"
+    bl_label="Skirt Physics"
+    bl_category="Skirt Physics"
     bl_space_type="VIEW_3D"
     bl_region_type="UI"
 
