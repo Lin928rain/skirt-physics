@@ -101,17 +101,49 @@ def selected_bodies(context,chain=False):
     elif len(bones)!=2:
         error("请选择两根姿态骨骼。","Select two pose bones.")
     result=[]
-    descendants=set(rig.children_recursive)
-    candidates=members(context.scene)
-    for bone in bones:
-        hits=[o for o in candidates if o in descendants and not o.get(TAG) and (
-            (o.parent==rig and o.parent_type=="BONE" and o.parent_bone==bone.name) or
-            any(getattr(getattr(o,k,None),"bone",None)==bone.name for k in ("mmd_rigid","mmr_bone")))]
+    mapping=bone_bodies(context.scene,rig,bones)
+    for bone,hits in zip(bones,mapping):
         if len(hits)!=1:
-            error(f"{bone.name} 对应 {len(hits)} 个刚体，请改用吸管。",
-                  f"{bone.name} maps to {len(hits)} bodies. Use the object pickers.")
+            error(f"{bone.name} 对应 {len(hits)} 个刚体，请用高级物体选择明确指定。",
+                  f"{bone.name} maps to {len(hits)} bodies. Choose an explicit body under Object pickers.")
         result.append(hits[0])
     return result
+
+
+def bone_bodies(scene,rig,bones):
+    """Resolve exact names under the selected rig, including PMX/MMR metadata."""
+    names={b.name for b in bones}
+    by_name={name:set() for name in names}
+    descendants=set(rig.children_recursive)
+    for obj in members(scene):
+        if obj not in descendants or obj.get(TAG):
+            continue
+        if obj.parent==rig and obj.parent_type=="BONE" and obj.parent_bone in names:
+            by_name[obj.parent_bone].add(obj)
+        for attr in ("mmd_rigid","mmr_bone"):
+            name=getattr(getattr(obj,attr,None),"bone",None)
+            if name in names:
+                by_name[name].add(obj)
+    return [sorted(by_name[b.name],key=lambda o:o.name) for b in bones]
+
+
+def body_bone(body):
+    """Find the pose bone for a highlighted body without changing selection."""
+    if body.parent and body.parent.type=="ARMATURE" and body.parent_type=="BONE":
+        rig=body.parent
+        bone=rig.pose.bones.get(body.parent_bone)
+        return (rig,bone) if bone else None
+    names={getattr(getattr(body,key,None),"bone","") for key in ("mmd_rigid","mmr_bone")}-{""}
+    parent=body.parent
+    while parent:
+        rigs=[o for o in parent.children if o.type=="ARMATURE"]
+        if parent.type=="ARMATURE":
+            rigs.append(parent)
+        hits=[(rig,rig.pose.bones[n]) for rig in rigs for n in names if n in rig.pose.bones]
+        if hits:
+            return hits[0] if len(hits)==1 else None
+        parent=parent.parent
+    return None
 
 
 def append_pairs(scene,triples):

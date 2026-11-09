@@ -4,7 +4,7 @@
 
 Skirt Physics adds lateral rigid-body joints and overlapping collision plates to existing skirt rigs. It uses Blender's native rigid-body world and is designed for local adjustments to an existing setup, such as an imported PMX skirt.
 
-**0.1.1 is a preview release.** Tested on Blender 5.2.2 LTS for Windows. Blender 5.2 or later is required. The panel defaults to English and supports Simplified Chinese.
+**0.1.2 is a preview release.** Tested on Blender 5.2.2 LTS for Windows. Blender 5.2 or later is required. The panel defaults to English and supports Simplified Chinese.
 
 ## Install
 
@@ -15,7 +15,7 @@ Skirt Physics adds lateral rigid-body joints and overlapping collision plates to
 ## Quick start
 
 1. Open a copy of a model with a configured rigid-body world. For a PMX model, build the physics in mmd_tools first. Move the timeline to the rigid-body cache start frame.
-2. Select the lateral joints to modify and click **Use picked or selected joints**. You can also pick a hidden joint by name. To create joints, select two pose bones or two rigid bodies, or capture two contiguous bone chains and review the proposed pairs.
+2. Select the lateral joints to modify and click **Use picked or selected joints**. You can also pick a hidden joint by name. To create joints, click **Pick bones in viewport**, click one bone and Shift-click the other, then connect the selected nodes. The panel shows the matching rigid bodies and highlights the endpoints before you add them. If a bone maps to multiple bodies, choose its candidate in the panel. To pair chains, capture two contiguous chains and review the proposed pairs.
 3. Review the viewport preview. Green lines show connections, cyan and orange show the two plates, and magenta marks estimated gaps where the joint axis supports that calculation. Existing travel limits stay as authored until you opt in to edit a specific local axis.
 4. Under **Collision targets**, reuse existing rigid bodies for legs, ribbons, or other objects, or add a static box proxy for a flat floor. The panel shows which pairs can currently collide. Automatic layer allocation is optional and refuses changes that would also enable unrelated collisions.
 5. Click **Inspect draft → Apply or update → Trial bake rigid-body world**. Reapplying replaces the previous generated setup. To revert, clear the bake if needed, return to the cache start frame, and click **Remove applied setup**.

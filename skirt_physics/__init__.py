@@ -13,6 +13,57 @@ def text(context,zh,en):
     return zh if context.scene.skirt_physics.chinese else en
 
 
+def redraw(self, context):
+    if context.screen:
+        for area in context.screen.areas:
+            if area.type == "VIEW_3D":
+                area.tag_redraw()
+
+
+def focus_picker(self, context):
+    self.focus_draft = False
+    redraw(self, context)
+
+
+def focus_row(self, context):
+    self.focus_draft = True
+    redraw(self, context)
+
+
+def pick_joint_only(self, obj):
+    constraint = obj.rigid_body_constraint
+    return bool(constraint and constraint.object1 and constraint.object2 and not obj.get(core.TAG))
+
+
+def pick_body_only(self, obj):
+    return bool(obj.rigid_body and not obj.get(core.TAG))
+
+
+def pose_selection(context):
+    rig = context.object
+    if context.mode != "POSE" or not rig or rig.type != "ARMATURE":
+        return None, []
+    return rig, list(context.selected_pose_bones or [])
+
+
+def enter_bone_pick(context):
+    rig = context.object
+    while rig and rig.type != "ARMATURE":
+        rig = rig.parent
+    if rig is None:
+        core.error("请先选中角色骨架。", "Select the character armature first.")
+    if context.mode not in {"OBJECT", "POSE"}:
+        core.error("请先退出当前编辑模式。", "Leave the current editing mode first.")
+    if context.mode != "POSE":
+        rig.select_set(True)
+        context.view_layer.objects.active = rig
+        bpy.ops.object.mode_set(mode="POSE")
+    p = context.scene.skirt_physics
+    p.pick_bones = True
+    p.show_pickers = False
+    p.focus_draft = False
+
+
 class SP_Pair(bpy.types.PropertyGroup):
     a: PointerProperty(type=bpy.types.Object)
     b: PointerProperty(type=bpy.types.Object)
@@ -53,14 +104,18 @@ class SP_Backup(bpy.types.PropertyGroup):
 class SP_State(bpy.types.PropertyGroup):
     chinese: BoolProperty(name="简体中文",default=False)
     pairs: CollectionProperty(type=SP_Pair)
-    pair_index: IntProperty()
+    pair_index: IntProperty(update=focus_row)
+    focus_draft: BoolProperty()
     a_chain: CollectionProperty(type=SP_Object)
     b_chain: CollectionProperty(type=SP_Object)
     targets: CollectionProperty(type=SP_Target)
     target_index: IntProperty()
-    pick_a: PointerProperty(type=bpy.types.Object)
-    pick_b: PointerProperty(type=bpy.types.Object)
-    pick_joint: PointerProperty(type=bpy.types.Object)
+    pick_a: PointerProperty(type=bpy.types.Object,poll=pick_body_only,update=focus_picker)
+    pick_b: PointerProperty(type=bpy.types.Object,poll=pick_body_only,update=focus_picker)
+    pick_joint: PointerProperty(type=bpy.types.Object,poll=pick_joint_only,update=focus_picker)
+    pick_bones: BoolProperty(update=redraw)
+    show_pickers: BoolProperty()
+    focus: BoolProperty(default=True,update=redraw)
     tune_response: BoolProperty()
     friction: FloatProperty(default=.5,min=0,max=1)
     bounce: FloatProperty(default=0,min=0,max=1)
@@ -78,6 +133,8 @@ class SP_OT_action(bpy.types.Operator):
     bl_label="Skirt Physics"
     bl_options={"UNDO"}
     action: StringProperty()
+    object_name: StringProperty()
+    slot: IntProperty(min=0,max=1)
 
     def execute(self,context):
         p=context.scene.skirt_physics
@@ -85,7 +142,16 @@ class SP_OT_action(bpy.types.Operator):
         action=self.action
         t=lambda zh,en:text(context,zh,en)
         try:
-            if action in {"PAIR","PICK"}:
+            if action=="POSE":
+                enter_bone_pick(context)
+            elif action=="CANDIDATE":
+                obj=bpy.data.objects.get(self.object_name)
+                if not obj or not pick_body_only(p,obj):
+                    core.error("候选刚体已不存在。","The candidate body is no longer available.")
+                setattr(p,("pick_a","pick_b")[self.slot],obj)
+                p.show_pickers=True
+
+            elif action in {"PAIR","PICK"}:
                 a,b=core.selected_bodies(context) if action=="PAIR" else (p.pick_a,p.pick_b)
                 core.append_pairs(scene,[(a,b,None)])
             elif action in {"A","B"}:
@@ -215,18 +281,43 @@ class SP_PT_main(bpy.types.Panel):
         ui.prop(p,"chinese",text="简体中文")
         box=ui.box()
         box.label(text=t("1. 横向连接","1. Lateral connections"))
-        box.prop(p,"pick_joint",text=t("指定关节（可选）","Pick joint (optional)"))
-        button(box,"ADOPT","使用指定或选中的关节","Use picked or selected joints","CONSTRAINT")
+        button(box,"POSE","在视口选骨骼","Pick bones in viewport","BONE_DATA")
+        rig,bones=pose_selection(context)
+        if rig:
+            box.prop(rig,"show_in_front",text=t("骨骼显示在模型前面","Show bones in front"))
+            box.label(text=t("左键选第一节，Shift + 左键加选第二节。","Click the first bone; Shift-click the second."))
+            if p.pick_bones:
+                for slot,(bone,hits) in enumerate(zip(bones[:2],core.bone_bodies(scene,rig,bones[:2]))):
+                    row=box.row()
+                    label=hits[0].name if len(hits)==1 else t(f"{len(hits)} 个候选刚体",f"{len(hits)} body candidates")
+                    row.label(text=f"{bone.name} → {label}",icon="BONE_DATA" if len(hits)==1 else "ERROR")
+                    if len(bones)<=2:
+                        for body in hits:
+                            op=box.operator("skirt_physics.action",text=f"{'AB'[slot]} · {body.name}",icon="MESH_CUBE")
+                            op.action,op.object_name,op.slot="CANDIDATE",body.name,slot
+                if len(bones)>2:
+                    box.label(text=t("单对连接只使用两根骨骼。","Select two bones for a single pair."))
         button(box,"PAIR","连接两个选中节点","Connect two selected nodes")
+        button(box,"ADOPT","使用指定或选中的关节","Use picked or selected joints","CONSTRAINT")
+        if p.pick_joint:
+            if pick_joint_only(p,p.pick_joint):
+                c=p.pick_joint.rigid_body_constraint
+                box.label(text=f"{c.object1.name} ↔ {c.object2.name}",icon="CONSTRAINT")
+            else:
+                box.label(text=t("旧的指定对象不是关节，请清空。","Clear the previous pick; it is not a joint."),icon="ERROR")
         row=box.row(align=True)
         button(row,"A","记录 A 链","Capture chain A")
         button(row,"B","记录 B 链","Capture chain B")
         row=box.row(align=True)
         row.label(text=f"A {len(p.a_chain)}  ·  B {len(p.b_chain)}")
         button(row,"CHAINS","配对 A / B 链","Pair chains A / B")
-        box.prop(p,"pick_a",text=t("刚体 A","Body A"))
-        box.prop(p,"pick_b",text=t("刚体 B","Body B"))
-        button(box,"PICK","添加吸管配对","Add picked bodies")
+        box.prop(p,"show_pickers",text=t("高级物体选择","Object pickers"))
+        if p.show_pickers:
+            box.prop(p,"pick_joint",text=t("指定刚体关节","Pick rigid-body joint"))
+            box.prop(p,"pick_a",text=t("刚体 A","Body A"))
+            box.prop(p,"pick_b",text=t("刚体 B","Body B"))
+            button(box,"PICK","添加指定刚体配对","Add picked bodies")
+        box.prop(p,"focus",text=t("高亮选中节点和关节","Highlight picked nodes and joints"))
         box.template_list("SP_UL_pairs","",p,"pairs",p,"pair_index",rows=3)
         if p.pairs and p.pair_index<len(p.pairs):
             r=p.pairs[p.pair_index]
@@ -302,16 +393,81 @@ class SP_PT_main(bpy.types.Panel):
                         t("试烘焙刚体世界","Trial bake rigid-body world")).free=baked
 
 
+def focus_lines(context, p):
+    """Collect viewport-space focus markers independently of the plate preview."""
+    groups = [[], [], []]
+    size = core.length(context.scene, .011)
+
+    def cross(point, index):
+        for axis in range(3):
+            delta = Vector(tuple(size if axis == i else 0 for i in range(3)))
+            groups[index].extend((point - delta, point + delta))
+
+    def mark_bone(rig, bone, index):
+        head, tail = (rig.matrix_world @ v for v in (bone.head, bone.tail))
+        groups[index].extend((head, tail))
+        cross(head, index)
+        cross(tail, index)
+
+    def mark_body(body, index):
+        bone_ref = core.body_bone(body)
+        if bone_ref:
+            mark_bone(*bone_ref, index)
+        elif body.type == "MESH":
+            points = [body.matrix_world @ Vector(v) for v in body.bound_box]
+            # Blender's bound_box order differs from the plate mesh order.
+            for i, j in ((0,1),(1,2),(2,3),(3,0),(4,5),(5,6),(6,7),(7,4),(0,4),(1,5),(2,6),(3,7)):
+                groups[index].extend((points[i], points[j]))
+        cross(body.matrix_world.translation, index)
+
+    def mark_pair(a, b, joint=None):
+        mark_body(a, 0)
+        mark_body(b, 1)
+        groups[2].extend((a.matrix_world.translation, b.matrix_world.translation))
+        if joint:
+            cross(joint.matrix_world.translation, 2)
+
+    if not p.focus:
+        return groups
+    if p.focus_draft and p.pairs and p.pair_index < len(p.pairs):
+        row = p.pairs[p.pair_index]
+        if row.a and row.b:
+            mark_pair(row.a, row.b, row.joint)
+            return groups
+    rig, bones = pose_selection(context)
+    if p.pick_bones and rig and bones and not (p.show_pickers and (p.pick_a or p.pick_b)):
+        for i, bone in enumerate(bones[:2]):
+            mark_bone(rig, bone, i)
+        mapping = core.bone_bodies(context.scene, rig, bones[:2])
+        if len(mapping) == 2 and all(len(items) == 1 for items in mapping):
+            a, b = (items[0] for items in mapping)
+            groups[2].extend((a.matrix_world.translation, b.matrix_world.translation))
+        return groups
+    selected = [o for o in context.selected_objects if pick_joint_only(p, o)]
+    if pick := p.pick_joint:
+        if pick_joint_only(p, pick):
+            selected = [pick]
+    if p.show_pickers and (p.pick_a or p.pick_b) and not p.focus_draft:
+        for i, body in enumerate((p.pick_a, p.pick_b)):
+            if body and pick_body_only(p, body):
+                mark_body(body, i)
+    elif selected:
+        for obj in selected[:8]:
+            c = obj.rigid_body_constraint
+            mark_pair(c.object1, c.object2, obj)
+    return groups
+
+
 def draw_preview():
     context=bpy.context
     scene=getattr(context,"scene",None)
     p=getattr(scene,"skirt_physics",None)
-    if not p or not p.preview:
+    if not p or not (p.preview or p.focus):
         return
     import gpu
     from gpu_extras.batch import batch_for_shader
     groups=[[],[],[],[]]
-    for pair in p.pairs:
+    for pair in (p.pairs if p.preview else ()):
         if not pair.enabled or not pair.a or not pair.b:
             continue
         try:
@@ -351,6 +507,25 @@ def draw_preview():
             shader.bind()
             shader.uniform_float("color",color)
             batch_for_shader(shader,"LINES",{"pos":positions}).draw(shader)
+
+    focus=focus_lines(context,p)
+    region=context.region
+    if not region or not any(focus):
+        return
+    shader=gpu.shader.from_builtin("POLYLINE_UNIFORM_COLOR")
+    depth=gpu.state.depth_test_get()
+    gpu.state.depth_test_set("NONE")
+    try:
+        for lines,color in zip(focus,((.12,.95,1,1),(1,.56,.12,1),(.98,.94,.45,1))):
+            if not lines:
+                continue
+            shader.bind()
+            shader.uniform_float("viewportSize",(region.width,region.height))
+            shader.uniform_float("lineWidth",3.5)
+            shader.uniform_float("color",color)
+            batch_for_shader(shader,"LINES",{"pos":lines}).draw(shader)
+    finally:
+        gpu.state.depth_test_set(depth)
 
 
 classes=(SP_Pair,SP_Object,SP_Target,SP_Backup,SP_State,SP_OT_action,SP_OT_cache,
