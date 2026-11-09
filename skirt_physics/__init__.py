@@ -1,0 +1,376 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Skirt Physics interface. Chinese is the default; English is available in the panel."""
+import bpy
+from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProperty,
+                       IntProperty, PointerProperty, StringProperty)
+from mathutils import Vector
+from . import core
+
+handle=None
+
+
+def text(context,zh,en):
+    return zh if context.scene.skirt_physics.chinese else en
+
+
+class SP_Pair(bpy.types.PropertyGroup):
+    a: PointerProperty(type=bpy.types.Object)
+    b: PointerProperty(type=bpy.types.Object)
+    joint: PointerProperty(type=bpy.types.Object)
+    enabled: BoolProperty(default=True)
+    plates: BoolProperty(default=True)
+    extend: FloatProperty(default=.01,min=0,precision=3)
+    compress: FloatProperty(default=.005,min=0,precision=3)
+    slip: FloatProperty(default=.01,min=0,precision=3)
+    limit_twist: BoolProperty()
+    twist: FloatProperty(default=.35,min=0,max=3.141593,subtype="ANGLE")
+    spring: FloatProperty(default=20,min=0)
+    damping: FloatProperty(default=.5,min=0,max=1)
+    edit_limit: BoolProperty()
+    axis: EnumProperty(items=[(a,a.upper(),"") for a in "xyz"])
+    coverage: FloatProperty(default=.54,min=.2,max=1,subtype="FACTOR")
+    height: FloatProperty(default=.042,min=.001,precision=3)
+    thickness: FloatProperty(default=.008,min=.001,precision=3)
+    offset: FloatProperty(default=.01,min=0,precision=3)
+    margin: FloatProperty(default=.001,min=0,precision=3)
+
+
+class SP_Object(bpy.types.PropertyGroup):
+    obj: PointerProperty(type=bpy.types.Object)
+
+
+class SP_Target(bpy.types.PropertyGroup):
+    obj: PointerProperty(type=bpy.types.Object)
+    kind: EnumProperty(items=[("BODY","已有刚体 / Existing body",""),("GROUND","静态盒形代理 / Static box","")])
+    ensure: BoolProperty()
+
+
+class SP_Backup(bpy.types.PropertyGroup):
+    obj: PointerProperty(type=bpy.types.Object)
+    payload: StringProperty()
+
+
+class SP_State(bpy.types.PropertyGroup):
+    chinese: BoolProperty(name="简体中文",default=True)
+    pairs: CollectionProperty(type=SP_Pair)
+    pair_index: IntProperty()
+    a_chain: CollectionProperty(type=SP_Object)
+    b_chain: CollectionProperty(type=SP_Object)
+    targets: CollectionProperty(type=SP_Target)
+    target_index: IntProperty()
+    pick_a: PointerProperty(type=bpy.types.Object)
+    pick_b: PointerProperty(type=bpy.types.Object)
+    pick_joint: PointerProperty(type=bpy.types.Object)
+    tune_response: BoolProperty()
+    friction: FloatProperty(default=.5,min=0,max=1)
+    bounce: FloatProperty(default=0,min=0,max=1)
+    pick_target: PointerProperty(type=bpy.types.Object)
+    kind: EnumProperty(items=[("BODY","已有刚体 / Existing body",""),("GROUND","静态盒形代理 / Static box","")])
+    ensure: BoolProperty()
+    preview: BoolProperty()
+    advanced: BoolProperty()
+    backups: CollectionProperty(type=SP_Backup)
+    applied: StringProperty()
+
+
+class SP_OT_action(bpy.types.Operator):
+    bl_idname="skirt_physics.action"
+    bl_label="Skirt Physics"
+    bl_options={"UNDO"}
+    action: StringProperty()
+
+    def execute(self,context):
+        p=context.scene.skirt_physics
+        scene=context.scene
+        action=self.action
+        t=lambda zh,en:text(context,zh,en)
+        try:
+            if action in {"PAIR","PICK"}:
+                a,b=core.selected_bodies(context) if action=="PAIR" else (p.pick_a,p.pick_b)
+                core.append_pairs(scene,[(a,b,None)])
+            elif action in {"A","B"}:
+                objects=core.selected_bodies(context,True)
+                chain=p.a_chain if action=="A" else p.b_chain
+                chain.clear()
+                for obj in objects:
+                    chain.add().obj=obj
+            elif action=="CHAINS":
+                a,b=([r.obj for r in rows] for rows in (p.a_chain,p.b_chain))
+                if not a or not b:
+                    core.error("请先记录 A、B 两条链。","Capture chains A and B first.")
+                n=core.append_pairs(scene,[(x,y,None) for x,y in zip(a,b)])
+                spare=abs(len(a)-len(b))
+                self.report({"INFO"},t(f"新增 {n} 对，未匹配 {spare} 个节点。",f"Added {n} pairs; {spare} unmatched."))
+            elif action=="ADOPT":
+                rows=[]
+                for obj in ([p.pick_joint] if p.pick_joint else context.selected_objects):
+                    c=obj.rigid_body_constraint
+                    if c and not obj.get(core.TAG):
+                        rows.append((c.object1,c.object2,obj))
+                if not rows:
+                    core.error("请在物体模式选中刚体关节。","Select existing joint objects in Object Mode.")
+                core.append_pairs(scene,rows)
+            elif action=="TARGET":
+                targets=([p.pick_target] if p.pick_target else
+                         [o for o in context.selected_objects if o.rigid_body and not o.get(core.TAG)])
+                if not targets:
+                    core.error("请用吸管选对象，或在视口多选已有刚体。","Pick a target or select existing rigid bodies.")
+                for obj in targets:
+                    if not any(r.obj==obj for r in p.targets):
+                        r=p.targets.add()
+                        r.obj,r.kind,r.ensure=obj,p.kind,p.ensure
+                p.target_index=max(0,len(p.targets)-1)
+            elif action in {"DEL_PAIR","DEL_TARGET"}:
+                rows,attr=(p.pairs,"pair_index") if action=="DEL_PAIR" else (p.targets,"target_index")
+                i=getattr(p,attr)
+                if 0<=i<len(rows):
+                    rows.remove(i)
+                    setattr(p,attr,max(0,min(i,len(rows)-1)))
+            elif action=="CHECK":
+                _,_,pairs,*_=core.check(context)
+                n=sum(r.plates for r in pairs)*2
+                self.report({"INFO"},t(f"草稿：{len(pairs)} 条连接、{n} 块片、{len(p.targets)} 个对象。",
+                                        f"Draft: {len(pairs)} pairs, {n} plates, {len(p.targets)} targets."))
+            elif action=="APPLY":
+                core.apply(context)
+            elif action=="REMOVE":
+                core.remove(context)
+            else:
+                return {"CANCELLED"}
+        except (ValueError,RuntimeError) as exc:
+            self.report({"ERROR"},str(exc))
+            return {"CANCELLED"}
+        if context.area:
+            context.area.tag_redraw()
+        return {"FINISHED"}
+
+
+class SP_OT_cache(bpy.types.Operator):
+    bl_idname="skirt_physics.cache"
+    bl_label="Skirt Physics Cache"
+    free: BoolProperty()
+
+    def invoke(self,context,event):
+        title=text(context,"清除烘焙" if self.free else "试烘焙",
+                   "Clear bake" if self.free else "Trial bake")
+        return context.window_manager.invoke_props_dialog(self,title=title)
+
+    def draw(self,context):
+        self.layout.label(text=text(context,"操作范围是整个场景的刚体世界。","This affects the whole rigid-body world."))
+        world=context.scene.rigidbody_world
+        if world:
+            cache=world.point_cache
+            self.layout.label(text=f"{cache.frame_start}–{cache.frame_end}")
+
+    def execute(self,context):
+        try:
+            cache=core.validate(context).point_cache
+            with context.temp_override(point_cache=cache):
+                result=bpy.ops.ptcache.free_bake() if self.free else bpy.ops.ptcache.bake(bake=True)
+            if "FINISHED" not in result:
+                core.error("Blender 未能更新缓存。","Blender could not update the cache.")
+            return {"FINISHED"}
+        except (ValueError,RuntimeError) as exc:
+            self.report({"ERROR"},str(exc))
+            return {"CANCELLED"}
+
+
+class SP_UL_pairs(bpy.types.UIList):
+    def draw_item(self,context,layout,data,item,icon,active_data,active_propname,index):
+        row=layout.row(align=True)
+        row.prop(item,"enabled",text="")
+        row.label(text=f"{item.a.name if item.a else '?'} ↔ {item.b.name if item.b else '?'}")
+        if item.joint:
+            row.label(text="",icon="CONSTRAINT")
+
+
+class SP_UL_targets(bpy.types.UIList):
+    def draw_item(self,context,layout,data,item,icon,active_data,active_propname,index):
+        obj=item.obj
+        row=layout.row()
+        row.label(text=obj.name if obj else "?",icon="MESH_CUBE")
+        rb=obj.rigid_body if obj else None
+        if item.kind=="GROUND":
+            row.label(text=text(context,"静态代理","Static proxy"))
+        elif rb:
+            zh,en=("跟随动画","Animated") if rb.kinematic else (
+                ("动态","Dynamic") if rb.type=="ACTIVE" else ("静态","Static"))
+            row.label(text=text(context,zh,en))
+
+
+class SP_PT_main(bpy.types.Panel):
+    bl_idname="SP_PT_skirt_physics"
+    bl_label="裙摆物理 / Skirt Physics"
+    bl_category="裙摆物理"
+    bl_space_type="VIEW_3D"
+    bl_region_type="UI"
+
+    def draw(self,context):
+        scene=context.scene
+        p=scene.skirt_physics
+        ui=self.layout
+        t=lambda zh,en:text(context,zh,en)
+        def button(parent,action,zh,en,icon="NONE"):
+            parent.operator("skirt_physics.action",text=t(zh,en),icon=icon).action=action
+        ui.prop(p,"chinese",text="简体中文")
+        box=ui.box()
+        box.label(text=t("1. 横向连接","1. Lateral connections"))
+        box.prop(p,"pick_joint",text=t("指定关节（可选）","Pick joint (optional)"))
+        button(box,"ADOPT","使用指定或选中的关节","Use picked or selected joints","CONSTRAINT")
+        button(box,"PAIR","连接两个选中节点","Connect two selected nodes")
+        row=box.row(align=True)
+        button(row,"A","记录 A 链","Capture chain A")
+        button(row,"B","记录 B 链","Capture chain B")
+        row=box.row(align=True)
+        row.label(text=f"A {len(p.a_chain)}  ·  B {len(p.b_chain)}")
+        button(row,"CHAINS","配对 A / B 链","Pair chains A / B")
+        box.prop(p,"pick_a",text=t("刚体 A","Body A"))
+        box.prop(p,"pick_b",text=t("刚体 B","Body B"))
+        button(box,"PICK","添加吸管配对","Add picked bodies")
+        box.template_list("SP_UL_pairs","",p,"pairs",p,"pair_index",rows=3)
+        if p.pairs and p.pair_index<len(p.pairs):
+            r=p.pairs[p.pair_index]
+            c=r.joint.rigid_body_constraint if r.joint else None
+            if r.a and r.b:
+                gap=(r.a.matrix_world.translation-r.b.matrix_world.translation).length*(scene.unit_settings.scale_length or 1)
+                box.label(text=t("当前原点间距","Current origin spacing")+f"  {gap*100:.1f} cm")
+                if not c:
+                    box.label(text=t("预计沿横向轴","Estimated along link")+
+                              f"  {max(0,gap-r.compress)*100:.1f}–{(gap+r.extend)*100:.1f} cm")
+            if c:
+                box.prop(r,"axis",text=t("已有局部轴","Existing local axis"))
+                lo=getattr(c,f"limit_lin_{r.axis}_lower")*(scene.unit_settings.scale_length or 1)
+                hi=getattr(c,f"limit_lin_{r.axis}_upper")*(scene.unit_settings.scale_length or 1)
+                box.label(text=f"{r.axis.upper()}: {lo*100:.1f} … {hi*100:.1f} cm" if
+                          getattr(c,f"use_limit_lin_{r.axis}") else t("此轴行程未启用","Axis limit disabled"))
+                box.prop(r,"edit_limit",text=t("修改此轴行程","Edit this axis"))
+            if not c or r.edit_limit:
+                box.prop(r,"extend",text=t("允许拉开 (m)","Extension (m)"))
+                box.prop(r,"compress",text=t("允许压近 (m)","Compression (m)"))
+            button(box,"DEL_PAIR","从草稿移除这一对","Remove draft pair","REMOVE")
+            box=ui.box()
+            box.label(text=t("2. 搭接碰撞片","2. Overlapping plates"))
+            box.prop(r,"plates",text=t("为这对生成碰撞片","Add plates for this pair"))
+            if r.plates:
+                box.prop(r,"coverage",text=t("单片长度 / 节点间距","Plate length / spacing"))
+                box.prop(r,"height",text=t("片高 (m)","Height (m)"))
+                box.prop(r,"thickness",text=t("厚度 (m)","Thickness (m)"))
+                box.prop(r,"offset",text=t("错层 (m)","Offset (m)"))
+            box.prop(p,"advanced",text=t("高级","Advanced"))
+            if p.advanced:
+                if r.plates:
+                    box.prop(r,"margin",text=t("片碰撞余量 (m)","Plate margin (m)"))
+                if not c:
+                    box.prop(r,"spring",text=t("回弹强度","Spring stiffness"))
+                    box.prop(r,"damping",text=t("阻尼","Damping"))
+                    box.prop(r,"slip",text=t("侧向错位 (m)","Cross-axis travel (m)"))
+                    box.prop(r,"limit_twist",text=t("限制横向轴扭转","Limit twist around link"))
+                    if r.limit_twist:
+                        box.prop(r,"twist",text=t("允许扭转","Allowed twist"))
+        box=ui.box()
+        box.label(text=t("3. 与谁碰撞","3. Collision targets"))
+        box.prop(p,"pick_target",text=t("对象","Object"))
+        box.prop(p,"kind",text=t("类型","Kind"))
+        if p.kind=="BODY":
+            box.prop(p,"ensure",text=t("按需尝试补通道","Add a collision layer if needed"))
+        button(box,"TARGET","添加对象或所选刚体","Add picked or selected bodies","ADD")
+        box.template_list("SP_UL_targets","",p,"targets",p,"target_index",rows=2)
+        if p.targets and p.target_index<len(p.targets):
+            target=p.targets[p.target_index]
+            if target.kind=="BODY":
+                target_box=box.column()
+                target_box.prop(target,"ensure",text=t("按需尝试补通道","Add a collision layer if needed"))
+                n,total=core.contacts(scene,target.obj)
+                target_box.label(text=t("当前允许碰撞","Currently allowed")+f"  {n}/{total}")
+            button(box,"DEL_TARGET","从草稿移除此对象","Remove draft target","REMOVE")
+        if p.advanced:
+            box.prop(p,"tune_response",text=t("调整裙摆刚体接触参数","Override skirt body contact response"))
+            if p.tune_response:
+                box.prop(p,"friction",text=t("摩擦","Friction"))
+                box.prop(p,"bounce",text=t("弹性","Bounciness"))
+        ui.prop(p,"preview",text=t("视口预览","Viewport preview"))
+        if p.preview:
+            ui.label(text=t("青／橙：搭接片   紫：预计缺口","Cyan/orange: plates; magenta: estimated gap"))
+        button(ui,"CHECK","检查草稿","Inspect draft")
+        button(ui,"APPLY","应用或更新（缓存起始帧）","Apply or update (cache start)","CHECKMARK")
+        if p.applied:
+            button(ui,"REMOVE","移除已应用设置","Remove applied setup","TRASH")
+        world=scene.rigidbody_world
+        if world:
+            baked=world.point_cache.is_baked
+            ui.operator("skirt_physics.cache",text=t("清除整个刚体世界烘焙","Clear world bake") if baked else
+                        t("试烘焙刚体世界","Trial bake rigid-body world")).free=baked
+
+
+def draw_preview():
+    context=bpy.context
+    scene=getattr(context,"scene",None)
+    p=getattr(scene,"skirt_physics",None)
+    if not p or not p.preview:
+        return
+    import gpu
+    from gpu_extras.batch import batch_for_shader
+    groups=[[],[],[],[]]
+    for pair in p.pairs:
+        if not pair.enabled or not pair.a or not pair.b:
+            continue
+        try:
+            a,b,x,y,z=core.frame_for(pair)
+            groups[0].extend((a,b))
+            if not pair.plates:
+                continue
+            for i,(_,matrix,half) in enumerate(core.plates(scene,pair)):
+                points=[matrix@Vector(tuple(x*y for x,y in zip(v,half))) for v in core.VERTS]
+                groups[i+1].extend(points[j] for edge in core.EDGES for j in edge)
+            if pair.joint:
+                c=pair.joint.rigid_body_constraint
+                if not c:
+                    continue
+                rotation=pair.joint.matrix_world.to_quaternion()
+                axis=rotation@Vector(tuple(float(a==pair.axis) for a in "xyz"))
+                if abs(axis.dot(x))<.95:
+                    continue
+                if pair.edit_limit:
+                    travel=core.length(scene,pair.extend if axis.dot(x)>0 else pair.compress)
+                else:
+                    if not getattr(c,f"use_limit_lin_{pair.axis}"):
+                        continue
+                    suffix="upper" if axis.dot(x)>0 else "lower"
+                    travel=abs(getattr(c,f"limit_lin_{pair.axis}_{suffix}"))
+            else:
+                travel=core.length(scene,pair.extend)
+            gap=max(0,(b-a).length*(.18-pair.coverage)+travel)
+            if gap:
+                center=(a+b)*.5+z*core.length(scene,.022)
+                groups[3].extend((center-x*gap*.5,center+x*gap*.5))
+        except (ValueError,RuntimeError):
+            continue
+    shader=gpu.shader.from_builtin("UNIFORM_COLOR")
+    for positions,color in zip(groups,((.4,.9,.4,1),(.1,.85,1,1),(1,.55,.2,1),(1,.15,.8,1))):
+        if positions:
+            shader.bind()
+            shader.uniform_float("color",color)
+            batch_for_shader(shader,"LINES",{"pos":positions}).draw(shader)
+
+
+classes=(SP_Pair,SP_Object,SP_Target,SP_Backup,SP_State,SP_OT_action,SP_OT_cache,
+         SP_UL_pairs,SP_UL_targets,SP_PT_main)
+
+
+def register():
+    global handle
+    for cls in classes:
+        bpy.utils.register_class(cls)
+    bpy.types.Scene.skirt_physics=PointerProperty(type=SP_State)
+    if not bpy.app.background:
+        handle=bpy.types.SpaceView3D.draw_handler_add(draw_preview,(),"WINDOW","POST_VIEW")
+
+
+def unregister():
+    global handle
+    if handle:
+        bpy.types.SpaceView3D.draw_handler_remove(handle,"WINDOW")
+        handle=None
+    del bpy.types.Scene.skirt_physics
+    for cls in reversed(classes):
+        bpy.utils.unregister_class(cls)

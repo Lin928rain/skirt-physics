@@ -1,0 +1,5 @@
+__pycache__/
+*.py[cod]
+*.blend
+*.blend[0-9]
+*.zip
