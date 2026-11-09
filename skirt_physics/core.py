@@ -115,6 +115,15 @@ def bone_bodies(scene,rig,bones):
     names={b.name for b in bones}
     by_name={name:set() for name in names}
     descendants=set(rig.children_recursive)
+    root=rig.parent
+    while root:
+        is_mmd_root=getattr(root,"mmd_type",None)=="ROOT"
+        is_mmr_root=getattr(getattr(root,"mmr_bone",None),"mmr_type",None)=="ROOT"
+        if is_mmd_root or is_mmr_root:
+            # PMX/MMR can put rigid bodies beside the armature under the model root.
+            descendants.update(root.children_recursive)
+            break
+        root=root.parent
     for obj in members(scene):
         if obj not in descendants or obj.get(TAG):
             continue

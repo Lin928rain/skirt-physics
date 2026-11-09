@@ -4,7 +4,7 @@ import bpy
 from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProperty,
                        IntProperty, PointerProperty, StringProperty)
 from mathutils import Vector
-from . import core
+from . import core, picker
 
 handle=None
 
@@ -114,6 +114,8 @@ class SP_State(bpy.types.PropertyGroup):
     pick_b: PointerProperty(type=bpy.types.Object,poll=pick_body_only,update=focus_picker)
     pick_joint: PointerProperty(type=bpy.types.Object,poll=pick_joint_only,update=focus_picker)
     pick_bones: BoolProperty(update=redraw)
+    limit_collection: BoolProperty(default=True)
+    pick_collection: StringProperty()
     show_pickers: BoolProperty()
     focus: BoolProperty(default=True,update=redraw)
     tune_response: BoolProperty()
@@ -281,7 +283,26 @@ class SP_PT_main(bpy.types.Panel):
         ui.prop(p,"chinese",text="简体中文")
         box=ui.box()
         box.label(text=t("1. 横向连接","1. Lateral connections"))
-        button(box,"POSE","在视口选骨骼","Pick bones in viewport","BONE_DATA")
+        pick_rig=picker.rig_from_selection(context)
+        if pick_rig:
+            box.prop(p,"limit_collection",text=t("限定拾取骨骼集合","Limit pick to bone collection"))
+            if p.limit_collection:
+                box.prop_search(p,"pick_collection",pick_rig.data,"collections_all",
+                                text=t("骨骼集合","Bone collection"))
+                scope=picker.collection_scope(pick_rig,p)
+                box.label(text=t("实际拾取范围","Effective pick scope")+": "+(scope or t("全部有刚体的骨骼","All mapped bones")))
+        box.operator("skirt_physics.viewport_pick",text=t("在视口点两节骨骼","Pick two bones in viewport"),icon="BONE_DATA")
+        if session := picker.current(context):
+            box.label(text=session.status(context))
+            for bone, body in session.picks:
+                box.label(text=f"{bone.name} → {body.name}",icon="CHECKMARK")
+            if session.hover:
+                bone, body = session.hover
+                box.label(text=f"{bone.name} → {body.name}",icon="BONE_DATA")
+                if len(session.hits)>1:
+                    box.label(text=t(f"重叠候选 {session.index+1}/{len(session.hits)} · Tab 切换",
+                                     f"Overlapping {session.index+1}/{len(session.hits)} · Tab to cycle"))
+        button(box,"POSE","使用 Blender 原生选骨","Use Blender bone selection")
         rig,bones=pose_selection(context)
         if rig:
             box.prop(rig,"show_in_front",text=t("骨骼显示在模型前面","Show bones in front"))
@@ -427,6 +448,17 @@ def focus_lines(context, p):
         if joint:
             cross(joint.matrix_world.translation, 2)
 
+    if session := picker.current(context):
+        for index,(bone,body) in enumerate(session.picks):
+            mark_bone(session.rig,bone,index)
+            cross(body.matrix_world.translation,index)
+        if session.hover:
+            bone, body = session.hover
+            mark_bone(session.rig,bone,2)
+            cross(body.matrix_world.translation,2)
+        if len(session.picks)==2:
+            groups[2].extend(body.matrix_world.translation for _,body in session.picks)
+        return groups
     if not p.focus:
         return groups
     if p.focus_draft and p.pairs and p.pair_index < len(p.pairs):
@@ -462,7 +494,7 @@ def draw_preview():
     context=bpy.context
     scene=getattr(context,"scene",None)
     p=getattr(scene,"skirt_physics",None)
-    if not p or not (p.preview or p.focus):
+    if not p or not (p.preview or p.focus or picker.current(context)):
         return
     import gpu
     from gpu_extras.batch import batch_for_shader
@@ -529,7 +561,7 @@ def draw_preview():
 
 
 classes=(SP_Pair,SP_Object,SP_Target,SP_Backup,SP_State,SP_OT_action,SP_OT_cache,
-         SP_UL_pairs,SP_UL_targets,SP_PT_main)
+         SP_UL_pairs,SP_UL_targets,picker.SP_OT_viewport_pick,SP_PT_main)
 
 
 def register():
@@ -546,6 +578,7 @@ def unregister():
     if handle:
         bpy.types.SpaceView3D.draw_handler_remove(handle,"WINDOW")
         handle=None
+    picker.clear()
     del bpy.types.Scene.skirt_physics
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)

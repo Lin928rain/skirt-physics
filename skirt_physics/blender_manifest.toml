@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "skirt_physics"
-version = "0.1.2"
+version = "0.1.3"
 name = "Skirt Physics"
 tagline = "Build lateral skirt joints and overlapping colliders"
 maintainer = "Skirt Physics contributors"
