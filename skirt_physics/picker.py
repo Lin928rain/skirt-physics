@@ -1,12 +1,19 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Viewport picker that only offers bones with a rigid body in the current world."""
 import bpy
+from bpy.props import BoolProperty
 from bpy_extras.view3d_utils import location_3d_to_region_2d
 from mathutils import Vector
 from . import core
 
 _sessions = {}
 RADIUS = 15
+PASSTHROUGH = {"PASS_THROUGH"}
+
+
+def contains(region, event):
+    return (region.x <= event.mouse_x < region.x + region.width and
+            region.y <= event.mouse_y < region.y + region.height)
 
 
 def current(context):
@@ -77,20 +84,84 @@ def scoped_candidates(scene, rig, state):
     return pairs
 
 
+def ordered_edges(count, closed):
+    edges = [(i, i + 1) for i in range(count - 1)]
+    if closed and count > 2:
+        edges.append((count - 1, 0))
+    return edges
+
+
+class ChildChoiceNeeded(Exception):
+    def __init__(self, parent, candidates):
+        self.parent = parent
+        self.candidates = candidates
+
+
+def ordered_pairs(picks, candidates, closed=False, include_children=False, choices=None):
+    chains = [[body] for _, body in picks]
+    if include_children:
+        choices = choices or {}
+        by_bone = {}
+        for bone, body in candidates:
+            by_bone.setdefault(bone, []).append(body)
+        children = {}
+        for bone in by_bone:
+            parent = bone.parent
+            while parent and parent not in by_bone:
+                parent = parent.parent
+            if parent:
+                children.setdefault(parent, []).append(bone)
+        used = {bone for bone, _ in picks}
+        used_bodies = {body for _, body in picks}
+        for (start, _), chain in zip(picks, chains):
+            bone = start
+            while bone in children:
+                options = [(child, body) for child in children[bone] if child not in used
+                           for body in by_bone[child] if body not in used_bodies]
+                if not options or (bone in choices and choices[bone] is None):
+                    break
+                if choices.get(bone) in options:
+                    bone, body = choices[bone]
+                elif len(options) == 1:
+                    bone, body = options[0]
+                else:
+                    raise ChildChoiceNeeded(bone, options)
+                used.add(bone)
+                used_bodies.add(body)
+                chain.append(body)
+
+    edges = ordered_edges(len(chains), closed)
+    return [(chains[i][depth], chains[j][depth], None)
+            for depth in range(max(map(len, chains), default=0))
+            for i,j in edges if depth < min(len(chains[i]), len(chains[j]))]
+
+
 class SP_OT_viewport_pick(bpy.types.Operator):
     bl_idname = "skirt_physics.viewport_pick"
-    bl_label = "Pick Rigged Bones"
+    bl_label = "Pick Bones in Order"
     bl_options = {"UNDO"}
+    closed: BoolProperty(options={"SKIP_SAVE"})
+    include_children: BoolProperty(options={"SKIP_SAVE"})
 
     def label(self, context, zh, en):
         return zh if context.scene.skirt_physics.chinese else en
 
+    @property
+    def branch(self):
+        return self.pending if self.include_children else None
+
     def status(self, context):
-        if len(self.picks) == 2:
-            return self.label(context, "已选两端 · Enter 确认 · Esc 取消",
-                              "Two ends picked · Enter confirm · Esc cancel")
-        return self.label(context, f"点选第 {len(self.picks)+1} 节 · Tab 切换重叠候选 · Esc 取消",
-                          f"Click bone {len(self.picks)+1} · Tab cycles overlapping candidates · Esc cancels")
+        if branch := self.branch:
+            return self.label(context, f"{branch.parent.name} · 点选高亮的子骨骼 · Tab 切换候选",
+                              f"{branch.parent.name} · Pick a highlighted child · Tab cycles candidates")
+        if self.include_children and self.choices:
+            return self.label(context, "已选好子链 · 确认添加连接 · Backspace 撤销分叉选择",
+                              "Child chains ready · Confirm connections · Backspace undoes a branch choice")
+        if len(self.picks) < 2:
+            return self.label(context, f"点选第 {len(self.picks)+1} 节 · Tab 切换候选 · Esc 取消",
+                              f"Click bone {len(self.picks)+1} · Tab cycles candidates · Esc cancels")
+        return self.label(context, f"已选 {len(self.picks)} 节 · 继续点选或 Enter 确认 · Backspace 撤销上一步",
+                          f"{len(self.picks)} picked · Keep picking or press Enter · Backspace removes last")
 
     def invoke(self, context, event):
         area = context.area
@@ -108,6 +179,10 @@ class SP_OT_viewport_pick(bpy.types.Operator):
             return {"CANCELLED"}
         self.area_key = area.as_pointer()
         self.picks = []
+        self.choices = {}
+        self.pending = None
+        self.closed = False
+        self.include_children = False
         self.hits = []
         self.hover = None
         self.index = 0
@@ -117,23 +192,28 @@ class SP_OT_viewport_pick(bpy.types.Operator):
         context.window_manager.modal_handler_add(self)
         return {"RUNNING_MODAL"}
 
-    def refresh(self, area, event):
-        region = next((r for r in area.regions if r.type == "WINDOW"), None)
+    def viewport_region(self, area, event):
+        window_region = None
+        for region in area.regions:
+            if not contains(region, event):
+                continue
+            if region.type == "WINDOW":
+                window_region = region
+            elif region.width > 2 and region.height > 2:
+                return None
+        return window_region
+
+    def refresh(self, area, region, event):
         view = area.spaces.active.region_3d
-        if not region or not view:
+        if not view:
             self.hits, self.hover = [], None
             return
         cursor = Vector((event.mouse_x - region.x, event.mouse_y - region.y))
-        over_sidebar = any(r.type == "UI" and r.width > 2 and
-                           r.x <= event.mouse_x < r.x + r.width and r.y <= event.mouse_y < r.y + r.height
-                           for r in area.regions)
-        if over_sidebar or not (0 <= cursor.x < region.width and 0 <= cursor.y < region.height):
-            self.hits, self.hover = [], None
-            return
         projected = []
         taken_bones = {bone for bone, _ in self.picks}
         taken_bodies = {body for _, body in self.picks}
-        for bone, body in self.candidates:
+        candidates = self.branch.candidates if self.branch else self.candidates
+        for bone, body in candidates:
             if bone in taken_bones or body in taken_bodies:
                 continue
             head, tail = (self.rig.matrix_world @ v for v in (bone.head, bone.tail))
@@ -148,47 +228,110 @@ class SP_OT_viewport_pick(bpy.types.Operator):
         self.hover = self.hits[self.index] if self.hits else None
 
     def finish(self, context):
+        if _sessions.get(self.area_key) is not self:
+            return
         _sessions.pop(self.area_key, None)
-        if area := context.area:
-            if area.as_pointer() == self.area_key:
+        for area in context.window.screen.areas if context.window else ():
+            if area.as_pointer() == self.area_key and area.type == "VIEW_3D":
                 area.header_text_set(None)
                 area.tag_redraw()
+                break
 
     def cancel(self, context):
         self.finish(context)
 
+    def update_branch(self, context):
+        try:
+            pairs = ordered_pairs(self.picks, self.candidates, self.closed, self.include_children, self.choices)
+        except ChildChoiceNeeded as branch:
+            self.pending = branch
+            pairs = None
+        else:
+            self.pending = None
+        self.hits, self.hover, self.index = [], None, 0
+        if context.area:
+            context.area.header_text_set(self.status(context))
+            context.area.tag_redraw()
+        return pairs
+
+    def choose_branch(self, context, choice):
+        branch = self.branch
+        if not branch or (choice is not None and choice not in branch.candidates):
+            return False
+        self.choices[branch.parent] = choice
+        self.update_branch(context)
+        return True
+
+    def confirm(self, context):
+        if len(self.picks) < 2:
+            return False
+        pairs = self.update_branch(context)
+        if pairs is None:
+            return False
+        try:
+            core.append_pairs(context.scene, pairs, grouped=True)
+        except (ValueError, RuntimeError) as exc:
+            self.report({"ERROR"}, str(exc))
+            return False
+        state = context.scene.skirt_physics
+        state.pick_bones = False
+        state.focus_draft = True
+        self.finish(context)
+        return True
+
     def modal(self, context, event):
-        area = context.area
-        if not area or area.as_pointer() != self.area_key:
+        if _sessions.get(self.area_key) is not self:
+            return {"CANCELLED", "PASS_THROUGH"}
+        areas = context.window.screen.areas if context.window else ()
+        area = next((item for item in areas if item.as_pointer() == self.area_key), None)
+        if not area or area.type != "VIEW_3D":
+            self.finish(context)
+            return {"CANCELLED", "PASS_THROUGH"}
+        region = self.viewport_region(area, event)
+        if event.type == "ESC" and event.value == "PRESS":
             self.finish(context)
             return {"CANCELLED"}
-        if event.type in {"ESC", "RIGHTMOUSE"} and event.value == "PRESS":
+        if not region:
+            if self.hover:
+                self.hits, self.hover = [], None
+                area.tag_redraw()
+            return PASSTHROUGH
+        if event.type == "RIGHTMOUSE" and event.value == "PRESS":
             self.finish(context)
             return {"CANCELLED"}
-        if event.type == "MOUSEMOVE" and len(self.picks) < 2:
-            self.refresh(area, event)
-        elif event.type == "TAB" and event.value == "PRESS" and self.hits and len(self.picks) < 2:
+        if event.type == "MOUSEMOVE":
+            self.refresh(area, region, event)
+            area.tag_redraw()
+            return PASSTHROUGH
+        elif event.type == "TAB" and event.value == "PRESS" and self.hits:
             self.index = (self.index + 1) % len(self.hits)
             self.hover = self.hits[self.index]
-        elif event.type == "LEFTMOUSE" and event.value == "PRESS" and self.hover and len(self.picks) < 2:
-            self.picks.append(self.hover)
-            self.hover = None
-            self.hits = []
-        elif event.type in {"RET", "NUMPAD_ENTER"} and event.value == "PRESS" and len(self.picks) == 2:
-            try:
-                a, b = (body for _, body in self.picks)
-                core.append_pairs(context.scene, [(a, b, None)])
-                state = context.scene.skirt_physics
-                state.pick_bones = False
-                state.focus_draft = True
-            except (ValueError, RuntimeError) as exc:
-                self.report({"ERROR"}, str(exc))
-                self.finish(context)
-                return {"CANCELLED"}
-            self.finish(context)
-            return {"FINISHED"}
-        elif event.type not in {"LEFTMOUSE", "RET", "NUMPAD_ENTER", "TAB"}:
-            return {"PASS_THROUGH"}
+        elif event.type == "BACK_SPACE" and event.value == "PRESS" and self.picks:
+            if self.include_children and self.choices:
+                self.choices.popitem()
+                self.update_branch(context)
+            else:
+                self.picks.pop()
+                self.choices.clear()
+                self.pending = None
+            self.refresh(area, region, event)
+        elif event.type == "LEFTMOUSE" and event.value == "PRESS":
+            self.refresh(area, region, event)
+            if not self.hover:
+                return PASSTHROUGH
+            if self.branch:
+                self.choose_branch(context, self.hover)
+            else:
+                self.picks.append(self.hover)
+                self.pending = None
+                self.choices.clear()
+                self.hover = None
+                self.hits = []
+        elif event.type in {"RET", "NUMPAD_ENTER"} and event.value == "PRESS":
+            if self.confirm(context):
+                return {"FINISHED"}
+        else:
+            return PASSTHROUGH
         area.header_text_set(self.status(context))
         area.tag_redraw()
         return {"RUNNING_MODAL"}

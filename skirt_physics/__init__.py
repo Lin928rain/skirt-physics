@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Skirt Physics interface. English is the default; Simplified Chinese is available in the panel."""
+from collections import Counter
+from fnmatch import fnmatchcase
+
 import bpy
 from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProperty,
                        IntProperty, PointerProperty, StringProperty)
@@ -7,6 +10,11 @@ from mathutils import Vector
 from . import core, picker
 
 handle=None
+TARGET_KINDS=[
+    ("BODY","Existing body / 已有刚体",""),
+    ("GROUND","Static box / 静态盒形代理",""),
+    ("GROUP","Connection group / 连接组",""),
+]
 
 
 def text(context,zh,en):
@@ -64,10 +72,15 @@ def enter_bone_pick(context):
     p.focus_draft = False
 
 
+class SP_Group(bpy.types.PropertyGroup):
+    expanded: BoolProperty()
+
+
 class SP_Pair(bpy.types.PropertyGroup):
     a: PointerProperty(type=bpy.types.Object)
     b: PointerProperty(type=bpy.types.Object)
     joint: PointerProperty(type=bpy.types.Object)
+    groups: CollectionProperty(type=SP_Group)
     enabled: BoolProperty(default=True)
     plates: BoolProperty(default=True)
     extend: FloatProperty(default=.01,min=0,precision=3)
@@ -92,7 +105,9 @@ class SP_Object(bpy.types.PropertyGroup):
 
 class SP_Target(bpy.types.PropertyGroup):
     obj: PointerProperty(type=bpy.types.Object)
-    kind: EnumProperty(items=[("BODY","Existing body / 已有刚体",""),("GROUND","Static box / 静态盒形代理","")])
+    group: StringProperty()
+    target_group: StringProperty()
+    kind: EnumProperty(items=TARGET_KINDS)
     ensure: BoolProperty()
 
 
@@ -103,6 +118,8 @@ class SP_Backup(bpy.types.PropertyGroup):
 
 class SP_State(bpy.types.PropertyGroup):
     chinese: BoolProperty(name="简体中文",default=False)
+    groups: CollectionProperty(type=SP_Group)
+    ungrouped_expanded: BoolProperty(default=True)
     pairs: CollectionProperty(type=SP_Pair)
     pair_index: IntProperty(update=focus_row)
     focus_draft: BoolProperty()
@@ -122,7 +139,9 @@ class SP_State(bpy.types.PropertyGroup):
     friction: FloatProperty(default=.5,min=0,max=1)
     bounce: FloatProperty(default=0,min=0,max=1)
     pick_target: PointerProperty(type=bpy.types.Object)
-    kind: EnumProperty(items=[("BODY","Existing body / 已有刚体",""),("GROUND","Static box / 静态盒形代理","")])
+    pick_group: StringProperty()
+    pick_target_group: StringProperty()
+    kind: EnumProperty(items=TARGET_KINDS)
     ensure: BoolProperty()
     preview: BoolProperty()
     advanced: BoolProperty()
@@ -137,6 +156,7 @@ class SP_OT_action(bpy.types.Operator):
     action: StringProperty()
     object_name: StringProperty()
     slot: IntProperty(min=0,max=1)
+    branch_index: IntProperty(default=-1,min=-1)
 
     def execute(self,context):
         p=context.scene.skirt_physics
@@ -144,7 +164,23 @@ class SP_OT_action(bpy.types.Operator):
         action=self.action
         t=lambda zh,en:text(context,zh,en)
         try:
-            if action=="POSE":
+            if action=="CONFIRM_PICK":
+                session=picker.current(context)
+                if not session or not session.confirm(context):
+                    return {"CANCELLED"}
+            elif action=="CHOOSE_CHILD":
+                session=picker.current(context)
+                branch=session.branch if session else None
+                if not branch or self.branch_index>=len(branch.candidates):
+                    return {"CANCELLED"}
+                choice=branch.candidates[self.branch_index] if self.branch_index>=0 else None
+                session.choose_branch(context,choice)
+                return {"CANCELLED"}
+            elif action=="CANCEL_PICK":
+                session=picker.current(context)
+                if session:
+                    session.finish(context)
+            elif action=="POSE":
                 enter_bone_pick(context)
             elif action=="CANDIDATE":
                 obj=bpy.data.objects.get(self.object_name)
@@ -166,7 +202,7 @@ class SP_OT_action(bpy.types.Operator):
                 a,b=([r.obj for r in rows] for rows in (p.a_chain,p.b_chain))
                 if not a or not b:
                     core.error("请先记录 A、B 两条链。","Capture chains A and B first.")
-                n=core.append_pairs(scene,[(x,y,None) for x,y in zip(a,b)])
+                n=core.append_pairs(scene,[(x,y,None) for x,y in zip(a,b)],grouped=True)
                 spare=abs(len(a)-len(b))
                 self.report({"INFO"},t(f"新增 {n} 对，未匹配 {spare} 个节点。",f"Added {n} pairs; {spare} unmatched."))
             elif action=="ADOPT":
@@ -177,17 +213,41 @@ class SP_OT_action(bpy.types.Operator):
                         rows.append((c.object1,c.object2,obj))
                 if not rows:
                     core.error("请在物体模式选中刚体关节。","Select existing joint objects in Object Mode.")
-                core.append_pairs(scene,rows)
+                core.append_pairs(scene,rows,grouped=len(rows)>1)
             elif action=="TARGET":
-                targets=([p.pick_target] if p.pick_target else
-                         [o for o in context.selected_objects if o.rigid_body and not o.get(core.TAG)])
-                if not targets:
-                    core.error("请用吸管选对象，或在视口多选已有刚体。","Pick a target or select existing rigid bodies.")
-                for obj in targets:
-                    if not any(r.obj==obj for r in p.targets):
+                group=p.pick_group
+                if group and group not in p.groups:
+                    core.error("请从列表选择一个裙摆连接组。","Choose a skirt connection group from the list.")
+                if group and not core.source_bodies(p.pairs,group):
+                    core.error("这个连接组没有启用的连接。","This group has no enabled connections.")
+                if p.kind=="GROUP":
+                    target_group=p.pick_target_group
+                    if not group or target_group not in p.groups or group==target_group:
+                        core.error("请选择两个不同的连接组。","Choose two different connection groups.")
+                    left,right=core.group_sides(p.pairs,group,target_group)
+                    if not left or not right:
+                        core.error("两组各自需要至少一个启用且未共用的刚体。",
+                                   "Each group needs at least one enabled body it does not share with the other.")
+                    group_key={group,target_group}
+                    for index,r in enumerate(p.targets):
+                        if r.kind=="GROUP" and {r.group,r.target_group}==group_key:
+                            p.target_index=index
+                            break
+                    else:
                         r=p.targets.add()
-                        r.obj,r.kind,r.ensure=obj,p.kind,p.ensure
-                p.target_index=max(0,len(p.targets)-1)
+                        r.kind,r.group,r.target_group,r.ensure="GROUP",group,target_group,p.ensure
+                        p.target_index=len(p.targets)-1
+                else:
+                    targets=([p.pick_target] if p.pick_target else
+                             [o for o in context.selected_objects if o.rigid_body and not o.get(core.TAG)])
+                    if not targets:
+                        core.error("请用吸管选对象，或在视口多选已有刚体。","Pick a target or select existing rigid bodies.")
+                    for obj in targets:
+                        if not any(r.obj==obj and r.group==group for r in p.targets):
+                            r=p.targets.add()
+                            r.obj,r.kind,r.ensure=obj,p.kind,p.ensure
+                            r.group=group
+                    p.target_index=max(0,len(p.targets)-1)
             elif action in {"DEL_PAIR","DEL_TARGET"}:
                 rows,attr=(p.pairs,"pair_index") if action=="DEL_PAIR" else (p.targets,"target_index")
                 i=getattr(p,attr)
@@ -244,6 +304,20 @@ class SP_OT_cache(bpy.types.Operator):
 
 
 class SP_UL_pairs(bpy.types.UIList):
+    def filter_items(self,context,data,propname):
+        ungrouped=self.list_id=="ungrouped"
+        group=self.list_id.removeprefix("group:")
+        pattern=f"*{self.filter_name.casefold()}*"
+        matches=[]
+        for pair in getattr(data,propname):
+            in_group=not pair.groups if ungrouped else group in pair.groups
+            if not in_group:
+                matches.append(self.bitflag_item_never_show)
+                continue
+            label=f"{pair.a.name if pair.a else '?'} ↔ {pair.b.name if pair.b else '?'}"
+            matches.append(self.bitflag_filter_item if fnmatchcase(label.casefold(),pattern) else 0)
+        return matches,[]
+
     def draw_item(self,context,layout,data,item,icon,active_data,active_propname,index):
         row=layout.row(align=True)
         row.prop(item,"enabled",text="")
@@ -256,7 +330,12 @@ class SP_UL_targets(bpy.types.UIList):
     def draw_item(self,context,layout,data,item,icon,active_data,active_propname,index):
         obj=item.obj
         row=layout.row()
+        if item.kind=="GROUP":
+            row.label(text=f"{item.group} ↔ {item.target_group}",icon="GROUP")
+            return
         row.label(text=obj.name if obj else "?",icon="MESH_CUBE")
+        if item.group:
+            row.label(text=item.group)
         rb=obj.rigid_body if obj else None
         if item.kind=="GROUND":
             row.label(text=text(context,"静态代理","Static proxy"))
@@ -291,17 +370,37 @@ class SP_PT_main(bpy.types.Panel):
                                 text=t("骨骼集合","Bone collection"))
                 scope=picker.collection_scope(pick_rig,p)
                 box.label(text=t("实际拾取范围","Effective pick scope")+": "+(scope or t("全部有刚体的骨骼","All mapped bones")))
-        box.operator("skirt_physics.viewport_pick",text=t("在视口点两节骨骼","Pick two bones in viewport"),icon="BONE_DATA")
         if session := picker.current(context):
             box.label(text=session.status(context))
-            for bone, body in session.picks:
-                box.label(text=f"{bone.name} → {body.name}",icon="CHECKMARK")
+            start=max(0,len(session.picks)-4)
+            if start:
+                box.label(text=t(f"起点 · {session.picks[0][0].name}",f"Start · {session.picks[0][0].name}"))
+            for index,(bone,body) in enumerate(session.picks[start:],start+1):
+                box.label(text=f"{index}. {bone.name}",icon="CHECKMARK")
             if session.hover:
                 bone, body = session.hover
                 box.label(text=f"{bone.name} → {body.name}",icon="BONE_DATA")
                 if len(session.hits)>1:
                     box.label(text=t(f"重叠候选 {session.index+1}/{len(session.hits)} · Tab 切换",
                                      f"Overlapping {session.index+1}/{len(session.hits)} · Tab to cycle"))
+            row=box.row()
+            row.enabled=len(session.picks)>=3
+            row.prop(session,"closed",text=t("环链模式","Close the loop"))
+            box.prop(session,"include_children",text=t("自动连选子节点","Connect child chains"))
+            if branch := session.branch:
+                options=box.box()
+                options.label(text=t(f"选择 {branch.parent.name} 的下一节",f"Continue from {branch.parent.name}"))
+                for index,(bone,body) in enumerate(branch.candidates):
+                    op=options.operator("skirt_physics.action",text=f"{bone.name} · {body.name}",icon="BONE_DATA")
+                    op.action,op.branch_index="CHOOSE_CHILD",index
+                button(options,"CHOOSE_CHILD","在这里结束这条子链","End this child chain here")
+            row=box.row()
+            confirm=row.row()
+            confirm.enabled=len(session.picks)>=2 and not session.branch
+            button(confirm,"CONFIRM_PICK","确认添加连接","Confirm connections","CHECKMARK")
+            button(row,"CANCEL_PICK","取消点选","Cancel picking","X")
+        else:
+            box.operator("skirt_physics.viewport_pick",text=t("在视口按顺序点骨骼","Pick bones in order"),icon="BONE_DATA")
         button(box,"POSE","使用 Blender 原生选骨","Use Blender bone selection")
         rig,bones=pose_selection(context)
         if rig:
@@ -339,9 +438,38 @@ class SP_PT_main(bpy.types.Panel):
             box.prop(p,"pick_b",text=t("刚体 B","Body B"))
             button(box,"PICK","添加指定刚体配对","Add picked bodies")
         box.prop(p,"focus",text=t("高亮选中节点和关节","Highlight picked nodes and joints"))
-        box.template_list("SP_UL_pairs","",p,"pairs",p,"pair_index",rows=3)
-        if p.pairs and p.pair_index<len(p.pairs):
-            r=p.pairs[p.pair_index]
+        counts=Counter(ref.name for pair in p.pairs for ref in pair.groups)
+        expanded_groups=set()
+        for group in p.groups:
+            if count := counts[group.name]:
+                section=box.box()
+                section.prop(group,"expanded",text=f"{group.name} ({count})",emboss=False,
+                             icon="TRIA_DOWN" if group.expanded else "TRIA_RIGHT")
+                if group.expanded:
+                    expanded_groups.add(group.name)
+                    section.template_list("SP_UL_pairs",f"group:{group.name}",p,"pairs",p,"pair_index",
+                                          rows=min(count,4))
+        ungrouped=sum(not pair.groups for pair in p.pairs)
+        if ungrouped:
+            section=box.box()
+            section.prop(p,"ungrouped_expanded",
+                         text=t(f"未分组连接 ({ungrouped})",f"Ungrouped connections ({ungrouped})"),
+                         emboss=False,icon="TRIA_DOWN" if p.ungrouped_expanded else "TRIA_RIGHT")
+            if p.ungrouped_expanded:
+                section.template_list("SP_UL_pairs","ungrouped",p,"pairs",p,"pair_index",rows=min(ungrouped,4))
+        active=p.pairs[p.pair_index] if 0<=p.pair_index<len(p.pairs) else None
+        show_active=active is not None and (
+            any(ref.name in expanded_groups for ref in active.groups) if active.groups else p.ungrouped_expanded)
+        controls=box.row()
+        controls.enabled=show_active
+        button(controls,"DEL_PAIR","删除选中连接","Delete selected connection","REMOVE")
+        if p.applied:
+            if any(pair.enabled for pair in p.pairs):
+                box.label(text=t("删除后点「应用或更新」同步到场景。","Apply or update to sync deletions."),icon="INFO")
+            else:
+                box.label(text=t("点「移除已应用设置」清除场景中的连接。","Remove applied setup to clear the scene."),icon="INFO")
+        if show_active:
+            r=active
             c=r.joint.rigid_body_constraint if r.joint else None
             if r.a and r.b:
                 gap=(r.a.matrix_world.translation-r.b.matrix_world.translation).length*(scene.unit_settings.scale_length or 1)
@@ -359,7 +487,6 @@ class SP_PT_main(bpy.types.Panel):
             if not c or r.edit_limit:
                 box.prop(r,"extend",text=t("允许拉开 (m)","Extension (m)"))
                 box.prop(r,"compress",text=t("允许压近 (m)","Compression (m)"))
-            button(box,"DEL_PAIR","从草稿移除这一对","Remove draft pair","REMOVE")
             box=ui.box()
             box.label(text=t("2. 搭接碰撞片","2. Overlapping plates"))
             box.prop(r,"plates",text=t("为这对生成碰撞片","Add plates for this pair"))
@@ -381,20 +508,33 @@ class SP_PT_main(bpy.types.Panel):
                         box.prop(r,"twist",text=t("允许扭转","Allowed twist"))
         box=ui.box()
         box.label(text=t("3. 与谁碰撞","3. Collision targets"))
-        box.prop(p,"pick_target",text=t("对象","Object"))
+        if p.groups:
+            box.prop_search(p,"pick_group",p,"groups",text=t("裙摆连接组","Skirt connection group"))
+            if not p.pick_group and p.kind!="GROUP":
+                box.label(text=t("未选组时使用全部启用的连接","With no group selected, use all enabled connections"))
         box.prop(p,"kind",text=t("类型","Kind"))
-        if p.kind=="BODY":
+        if p.kind=="GROUP":
+            box.prop_search(p,"pick_target_group",p,"groups",text=t("目标连接组","Target connection group"))
+        else:
+            box.prop(p,"pick_target",text=t("对象","Object"))
+        if p.kind in {"BODY","GROUP"}:
             box.prop(p,"ensure",text=t("按需尝试补通道","Add a collision layer if needed"))
-        button(box,"TARGET","添加对象或所选刚体","Add picked or selected bodies","ADD")
+        if p.kind=="GROUP":
+            button(box,"TARGET","添加组间碰撞","Add group collision","ADD")
+        else:
+            button(box,"TARGET","添加对象或所选刚体","Add picked or selected bodies","ADD")
         box.template_list("SP_UL_targets","",p,"targets",p,"target_index",rows=2)
         if p.targets and p.target_index<len(p.targets):
             target=p.targets[p.target_index]
-            if target.kind=="BODY":
+            if target.kind in {"BODY","GROUP"}:
                 target_box=box.column()
                 target_box.prop(target,"ensure",text=t("按需尝试补通道","Add a collision layer if needed"))
-                n,total=core.contacts(scene,target.obj)
+                if target.kind=="GROUP":
+                    n,total=core.group_contacts(scene,target.group,target.target_group)
+                else:
+                    n,total=core.contacts(scene,target.obj,target.group)
                 target_box.label(text=t("当前允许碰撞","Currently allowed")+f"  {n}/{total}")
-            button(box,"DEL_TARGET","从草稿移除此对象","Remove draft target","REMOVE")
+            button(box,"DEL_TARGET","从草稿移除此碰撞目标","Remove draft target","REMOVE")
         if p.advanced:
             box.prop(p,"tune_response",text=t("调整裙摆刚体接触参数","Override skirt body contact response"))
             if p.tune_response:
@@ -449,15 +589,27 @@ def focus_lines(context, p):
             cross(joint.matrix_world.translation, 2)
 
     if session := picker.current(context):
+        if branch := session.branch:
+            parent_end=session.rig.matrix_world @ branch.parent.tail
+            mark_bone(session.rig,branch.parent,2)
+            for bone in {bone for bone,_ in branch.candidates}:
+                mark_bone(session.rig,bone,0)
+                groups[0].extend((parent_end,session.rig.matrix_world @ bone.head))
+            if session.hover:
+                bone,body=session.hover
+                mark_bone(session.rig,bone,1)
+                cross(body.matrix_world.translation,1)
+            return groups
         for index,(bone,body) in enumerate(session.picks):
-            mark_bone(session.rig,bone,index)
-            cross(body.matrix_world.translation,index)
+            color=0 if index==0 else 1
+            mark_bone(session.rig,bone,color)
+            cross(body.matrix_world.translation,color)
         if session.hover:
             bone, body = session.hover
             mark_bone(session.rig,bone,2)
             cross(body.matrix_world.translation,2)
-        if len(session.picks)==2:
-            groups[2].extend(body.matrix_world.translation for _,body in session.picks)
+        for a,b in picker.ordered_edges(len(session.picks),session.closed):
+            groups[2].extend(session.picks[i][1].matrix_world.translation for i in (a,b))
         return groups
     if not p.focus:
         return groups
@@ -560,7 +712,7 @@ def draw_preview():
         gpu.state.depth_test_set(depth)
 
 
-classes=(SP_Pair,SP_Object,SP_Target,SP_Backup,SP_State,SP_OT_action,SP_OT_cache,
+classes=(SP_Group,SP_Pair,SP_Object,SP_Target,SP_Backup,SP_State,SP_OT_action,SP_OT_cache,
          SP_UL_pairs,SP_UL_targets,picker.SP_OT_viewport_pick,SP_PT_main)
 
 

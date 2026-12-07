@@ -155,7 +155,7 @@ def body_bone(body):
     return None
 
 
-def append_pairs(scene,triples):
+def append_pairs(scene,triples,grouped=False):
     p=scene.skirt_physics
     known={key(r.a,r.b) for r in p.pairs}
     lookup={}
@@ -163,10 +163,13 @@ def append_pairs(scene,triples):
         c=j.rigid_body_constraint
         lookup.setdefault(key(c.object1,c.object2),[]).append(j)
     planned=[]
+    members_of_group=set()
     for a,b,j in triples:
         if not a or not b or a==b or not a.rigid_body or not b.rigid_body:
             error("每条连接需要两个不同的刚体。","Each connection needs two distinct rigid bodies.")
         k=key(a,b)
+        if grouped:
+            members_of_group.add(k)
         if k in known:
             continue
         choices=lookup.get(k,[])
@@ -177,6 +180,14 @@ def append_pairs(scene,triples):
     for a,b,j in planned:
         row=p.pairs.add()
         row.a,row.b,row.joint=a,b,j
+    if members_of_group:
+        group=p.groups.add()
+        group.name=f"连接组 {len(p.groups)}" if p.chinese else f"Connection group {len(p.groups)}"
+        group.expanded=True
+        for row in p.pairs:
+            if key(row.a,row.b) in members_of_group:
+                row.groups.add().name=group.name
+        p.pick_group=group.name
     if planned:
         p.pair_index=len(p.pairs)-1
         p.preview=True
@@ -300,10 +311,17 @@ def overlap(a,b):
     return any(x and y for x,y in zip(a,b))
 
 
-def collision_plan(bodies,sources,targets,blocked):
+def collision_plan(bodies,target_sources,blocked):
     masks={o:list(o.rigid_body.collision_collections) for o in bodies}
-    desired={key(a,b) for a in sources for b in targets if a!=b}
-    for target in targets:
+    allowed=blocked|{key(a,b) for b,sources in target_sources.items() for a in sources if a!=b}
+    free_channels=[i for i in range(20) if not any(bits[i] for bits in masks.values())]
+    assigned={}
+
+    def conflict(group):
+        return next(((a,b) for a,b in itertools.combinations(group,2)
+                     if key(a,b) not in allowed and not overlap(masks[a],masks[b])),None)
+
+    for target,sources in target_sources.items():
         links=[a for a in sources if a!=target]
         if any(key(a,target) in blocked for a in links):
             error(f"{target.name} 的请求与关节禁碰冲突。",
@@ -311,17 +329,31 @@ def collision_plan(bodies,sources,targets,blocked):
         missing=[a for a in links if not overlap(masks[a],masks[target])]
         if not missing:
             continue
-        free=next((i for i in range(20) if not any(bits[i] for bits in masks.values())),None)
-        if free is None:
-            error("刚体世界没有空闲的碰撞通道。","No free collision layer.")
-        group=[target,*missing]
-        for a,b in itertools.combinations(group,2):
-            if key(a,b) not in desired|blocked and not overlap(masks[a],masks[b]):
-                error(f"添加 {target.name} 会连带改变 {a.name} 与 {b.name} 的碰撞。请手动分组。",
-                      f"Adding {target.name} would also enable {a.name} / {b.name}. Set layers manually.")
+        group={target,*missing}
+        if pair:=conflict(group):
+            a,b=pair
+            error(f"添加 {target.name} 会连带改变 {a.name} 与 {b.name} 的碰撞。请手动分组。",
+                  f"Adding {target.name} would also enable {a.name} / {b.name}. Set layers manually.")
+        channel=next((i for i,current in assigned.items() if not conflict(current|group)),None)
+        if channel is None:
+            if not free_channels:
+                error("刚体世界没有空闲的碰撞通道。","No free collision layer.")
+            channel=free_channels.pop(0)
+        assigned.setdefault(channel,set()).update(group)
         for o in group:
-            masks[o][free]=True
+            masks[o][channel]=True
     return {o:mask for o,mask in masks.items() if mask!=list(o.rigid_body.collision_collections)}
+
+
+def source_bodies(pairs,group=""):
+    return {body for pair in pairs if pair.enabled and (not group or group in pair.groups)
+            for body in (pair.a,pair.b) if body and body.rigid_body}
+
+
+def group_sides(pairs,source_group,target_group):
+    sources=source_bodies(pairs,source_group)
+    targets=source_bodies(pairs,target_group)
+    return sources-targets,targets-sources
 
 
 def check(context,editing=False):
@@ -363,13 +395,26 @@ def check(context,editing=False):
                 if any(c.rigid_body and c not in generated for c in o.children):
                     error(f"{o.name} 已有刚体子物体。",f"{o.name} already has a rigid child.")
     seen_targets=set()
-    sources={o for r in pairs for o in (r.a,r.b)}
+    sources=source_bodies(pairs)
     for r in p.targets:
+        if r.kind=="GROUP":
+            if not r.group or not r.target_group or r.group==r.target_group or (
+                    r.group not in p.groups or r.target_group not in p.groups):
+                error("请选择两个不同的连接组。","Choose two different connection groups.")
+            target_key=frozenset((r.group,r.target_group))
+            if target_key in seen_targets:
+                error("这两个连接组之间已有碰撞设置。","These groups already have a collision setting.")
+            seen_targets.add(target_key)
+            continue
+        scoped_sources=source_bodies(pairs,r.group) if r.group else sources
+        if not scoped_sources:
+            continue
         o=r.obj
-        if not o or o not in set(scene.objects)|bodies or o in generated or o in seen_targets:
+        target_key=(o,r.group)
+        if not o or o not in set(scene.objects)|bodies or o in generated or target_key in seen_targets:
             error("碰撞对象缺失、重复或不在场景中。","Missing, duplicate or out-of-scene collision target.")
-        seen_targets.add(o)
-        if r.kind=="BODY" and (o not in bodies or o in sources):
+        seen_targets.add(target_key)
+        if r.kind=="BODY" and (o not in bodies or o in scoped_sources):
             error("请选择同一刚体世界中、裙摆配对之外的已有刚体。",
                   "Select an existing world body outside the selected skirt pairs.")
         if r.kind=="GROUND" and (o.type!="MESH" or o.rigid_body):
@@ -401,15 +446,31 @@ def apply(context):
             elif r.edit_limit:
                 remember(r.joint, f"use_limit_lin_{r.axis}", f"limit_lin_{r.axis}_lower", f"limit_lin_{r.axis}_upper")
                 limit(scene,r.joint.rigid_body_constraint,r.axis,r)
-        targets=[]
+        target_sources={}
+        ground_proxies={}
+        blocked=blocked_pairs(joints)
         for r in p.targets:
+            if r.kind=="GROUP":
+                if r.ensure:
+                    left,right=group_sides(pairs,r.group,r.target_group)
+                    for obj in right:
+                        eligible={body for body in left if key(body,obj) not in blocked}
+                        target_sources.setdefault(obj,set()).update(eligible)
+                continue
+            scoped_sources=source_bodies(pairs,r.group) if r.group else sources
+            if not scoped_sources:
+                continue
             if r.kind=="GROUND":
-                obj=ground(context,r.obj,token)
-                bodies.add(obj)
-                targets.append(obj)
+                if r.obj not in ground_proxies:
+                    ground_proxies[r.obj]=ground(context,r.obj,token)
+                    bodies.add(ground_proxies[r.obj])
+                obj=ground_proxies[r.obj]
             elif r.ensure:
-                targets.append(r.obj)
-        for obj,mask in collision_plan(bodies,sources,targets,blocked_pairs(joints)).items():
+                obj=r.obj
+            else:
+                continue
+            target_sources.setdefault(obj,set()).update(scoped_sources)
+        for obj,mask in collision_plan(bodies,target_sources,blocked).items():
             if obj.get(TAG)!=token:
                 remember(obj,"bits")
             obj.rigid_body.collision_collections=mask
@@ -463,8 +524,8 @@ def remove(context):
         context.view_layer.update()
 
 
-def contacts(scene,target):
-    sources={o for r in scene.skirt_physics.pairs if r.enabled for o in (r.a,r.b) if o and o.rigid_body}
+def contacts(scene,target,group=""):
+    sources=source_bodies(scene.skirt_physics.pairs,group)
     bodies=members(scene)
     if target not in bodies:
         return 0,len(sources)
@@ -472,3 +533,14 @@ def contacts(scene,target):
     return sum(o in bodies and o!=target and key(o,target) not in blocked and
                overlap(o.rigid_body.collision_collections,target.rigid_body.collision_collections)
                for o in sources),len(sources)
+
+
+def group_contacts(scene,source_group,target_group):
+    left,right=group_sides(scene.skirt_physics.pairs,source_group,target_group)
+    bodies=members(scene)
+    left,right=left&bodies,right&bodies
+    blocked=blocked_pairs(members(scene,True))
+    count=sum(key(a,b) not in blocked and
+              overlap(a.rigid_body.collision_collections,b.rigid_body.collision_collections)
+              for a in left for b in right)
+    return count,len(left)*len(right)
